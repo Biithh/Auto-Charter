@@ -471,8 +471,12 @@ def whisper_words(audio16: np.ndarray, language: str | None, log=print) -> list[
     dev = 0 if torch.cuda.is_available() else -1
     dtype = torch.float16 if torch.cuda.is_available() else torch.float32
     log("  escuchando la voz con Whisper (palabra a palabra)...")
+    # batch_size=1: con return_timestamps="word" el pipeline guarda la atencion cruzada de cada trozo del lote, y con
+    # batch_size=4 esta pasada reservaba ~23 GB en una RTX 3090 (8,3 GB con 1); con 14 GB libres ya se quedaba sin memoria,
+    # asi que en una grafica de 12 GB es casi seguro que falla y Charter sigue sin comparar la letra con lo que se oye. Con 1:
+    # las mismas palabras (753 frente a 746, 99,5 % iguales, mismos tiempos) y mas rapido (30 s frente a 40 s, 5 min).
     asr = pipeline("automatic-speech-recognition", model=WHISPER_MODEL, torch_dtype=dtype, device=dev,
-                   chunk_length_s=30, batch_size=4)
+                   chunk_length_s=30, batch_size=1)
     kw = {"task": "transcribe"}
     if language:
         kw["language"] = language
