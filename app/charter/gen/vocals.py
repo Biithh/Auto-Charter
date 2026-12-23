@@ -14,6 +14,15 @@ PITCH_HOP = 0.01  # 10 ms
 # la palabra la voz sigue con tono y no empieza otra palabra, la palabra se alarga hasta donde se apaga la voz
 HOLD_EXTEND = True
 HOLD_MAX_S = 4.0
+# Notas cuyo tono cantado cae cerca de la frontera entre dos semitonos: se elige el de la tonalidad de la cancion
+# (estimada con la misma curva de tono ya corregida de afinacion). Medido en 63 canciones oficiales apartadas del
+# entrenamiento: nota correcta (sin contar la octava) 64,4% -> 69,1% (apartadas 65,1 -> 70,3; las de nivel 5-6,
+# 61,0 -> 64,2). Ajustar siempre a la tonalidad (margen 0,5) mejoraba mas las apartadas pero empeoraba las dificiles.
+KEY_AWARE = True
+KEY_MARGIN = 0.3  # semitonos alrededor del punto medio en los que decide la tonalidad
+_KK_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])  # Krumhansl-Kessler
+_KK_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+_SCALES = {"major": (0, 2, 4, 5, 7, 9, 11), "minor": (0, 2, 3, 5, 7, 8, 10)}
 
 
 def track_pitch(vocals_mono: np.ndarray, sr: int, log=print) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -74,7 +83,31 @@ def _tuning_offset(midi, per) -> float:
     return float(np.angle(np.mean(np.exp(2j * np.pi * frac))) / (2 * np.pi)) if len(frac) else 0.0
 
 
-def _segment_pitch(times, midi, per, t0, t1, voiced_thr=0.45):
+def _song_scale(midi, per) -> set[int] | None:
+    """Clases de nota de la tonalidad mas probable (perfiles de Krumhansl-Kessler sobre los tramos con voz)."""
+    v = midi[(per >= 0.6) & np.isfinite(midi)]
+    if len(v) < 50:
+        return None
+    h = np.bincount(np.round(v).astype(int) % 12, minlength=12).astype(float)
+    best = max((float(np.corrcoef(np.roll(prof, k), h)[0, 1]), k, mode)
+               for mode, prof in (("major", _KK_MAJOR), ("minor", _KK_MINOR)) for k in range(12))
+    return {(best[1] + d) % 12 for d in _SCALES[best[2]]}
+
+
+def _round_pitch(x: float, scale: set[int] | None = None) -> int:
+    """El semitono de un tono cantado; cerca de la frontera entre dos, el que esta en la tonalidad."""
+    r = int(round(x))
+    if not KEY_AWARE or scale is None or r % 12 in scale:
+        return r
+    lo = int(np.floor(x))
+    if abs(x - lo - 0.5) < KEY_MARGIN:
+        alt = lo + 1 if r == lo else lo
+        if alt % 12 in scale:
+            return alt
+    return r
+
+
+def _segment_pitch(times, midi, per, t0, t1, voiced_thr=0.45, scale=None):
     """Partes estables de tono dentro de [t0, t1]: [(inicio, fin, nota_midi)]."""
     i0, i1 = int(t0 / PITCH_HOP), int(t1 / PITCH_HOP) + 1
     seg_m = midi[i0:i1]
@@ -101,12 +134,12 @@ def _segment_pitch(times, midi, per, t0, t1, voiced_thr=0.45):
             # comprobar que el cambio se mantiene (no es un vibrato)
             look = seg_m[k:k + 6][voiced[k:k + 6]]
             if len(look) >= 4 and abs(np.median(look) - med) > 1.2:
-                out.append((cur_start, k, int(round(med))))
+                out.append((cur_start, k, _round_pitch(float(med), scale)))
                 cur_start, cur_vals = k, [val]
                 continue
         cur_vals.append(val)
     if cur_start is not None:
-        out.append((cur_start, len(notes), int(round(np.median(cur_vals)))))
+        out.append((cur_start, len(notes), _round_pitch(float(np.median(cur_vals)), scale)))
     res = [(t0 + a * PITCH_HOP, t0 + b * PITCH_HOP, p) for a, b, p in out if (b - a) * PITCH_HOP >= 0.06]
     return res, vfrac
 
@@ -164,6 +197,7 @@ def generate_vocal_track(lyr: Lyrics, times, midi, per, tm: TempoMap, time_offse
     vt = VocalTrack()
     q = RES // 8  # cuantizacion fina (fusas) para no perder precision
     midi = midi - _tuning_offset(midi, per)
+    scale = _song_scale(midi, per)
     starts = [w.start for l in lyr.lines for w in l.words]
     for li, line in enumerate(lyr.lines):
         words: list[Word] = line.words
@@ -180,7 +214,7 @@ def generate_vocal_track(lyr: Lyrics, times, midi, per, tm: TempoMap, time_offse
             dur = max(w.end - w.start, 0.08)
             # 1) si el cantante cambia de nota tantas veces como silabas tiene la palabra, cada silaba
             #    empieza donde empieza su nota (lo mas parecido a como se canta de verdad)
-            wsegs, wv = _segment_pitch(times, midi, per, w.start, w.end + 0.05)
+            wsegs, wv = _segment_pitch(times, midi, per, w.start, w.end + 0.05, scale=scale)
             if len(syls) > 1 and len(wsegs) >= len(syls) and wv >= 0.3:
                 scores = []
                 for k in range(len(wsegs) - 1):
@@ -205,7 +239,7 @@ def generate_vocal_track(lyr: Lyrics, times, midi, per, tm: TempoMap, time_offse
             bounds = w.start + np.concatenate([[0], np.cumsum(weights) / weights.sum()]) * dur
             for si, s in enumerate(syls):
                 s0, s1 = float(bounds[si]), float(bounds[si + 1])
-                segs, vfrac = _segment_pitch(times, midi, per, s0, s1)
+                segs, vfrac = _segment_pitch(times, midi, per, s0, s1, scale=scale)
                 last_syl_of_word = si == len(syls) - 1
                 text = s if last_syl_of_word else s + "-"
                 if not segs or vfrac < 0.3:
