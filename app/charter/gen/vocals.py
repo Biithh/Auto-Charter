@@ -13,7 +13,17 @@ PITCH_HOP = 0.01  # 10 ms
 # vocales largas ("salvacioooon"): el alineador suele cerrar la palabra antes de que acabe la nota sostenida. Si tras
 # la palabra la voz sigue con tono y no empieza otra palabra, la palabra se alarga hasta donde se apaga la voz
 HOLD_EXTEND = True
-HOLD_MAX_S = 4.0
+HOLD_MAX_S = 8.0  # (antes 4,0) la nota final de una frase puede sostenerse mas
+# Cortes de nota dentro de una silaba y final de las notas largas. Medido en 63 canciones oficiales (50 apartadas del
+# entrenamiento): con 6 tramas / 0,06 s / 8 tramas / 4 s Charter escribia 1,35 notas por silaba (Harmonix 1,19) y un
+# 26 % de deslizamientos "+" (Harmonix 15,8 %), cortando en subidas y caidas momentaneas. Con estos valores: 1,20 notas
+# por silaba, 16,4 % "+", nota correcta 58,8 -> 63,7 % (contando las notas habladas como fallo), inicio de notas F1
+# 70,9 -> 73,8, notas largas de Harmonix cubiertas menos de la mitad 41,7 -> 34,0 %. Igual en apartadas y de nivel 5-6.
+SEG_CHANGE = 1.2  # semitonos que tiene que moverse el tono para empezar otra nota
+SEG_CHANGE_FRAMES = 12  # tramas (10 ms) que tiene que durar el cambio, y las que necesita la nota anterior (antes 6)
+SEG_MIN_S = 0.12  # nota mas corta que se escribe (antes 0,06)
+SEG_MAX_PER_SYL = 3  # notas como mucho por silaba (la primera + deslizamientos "+")
+HOLD_GAP_FRAMES = 25  # tramas sin voz que cortan una nota sostenida (antes 8): el vibrato ancho las cortaba
 
 
 def track_pitch(vocals_mono: np.ndarray, sr: int, log=print) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -97,17 +107,23 @@ def _segment_pitch(times, midi, per, t0, t1, voiced_thr=0.45):
             cur_start, cur_vals = k, [val]
             continue
         med = np.median(cur_vals)
-        if abs(val - med) > 1.2 and len(cur_vals) >= 6:
+        if abs(val - med) > SEG_CHANGE and len(cur_vals) >= SEG_CHANGE_FRAMES:
             # comprobar que el cambio se mantiene (no es un vibrato)
-            look = seg_m[k:k + 6][voiced[k:k + 6]]
-            if len(look) >= 4 and abs(np.median(look) - med) > 1.2:
+            look = seg_m[k:k + SEG_CHANGE_FRAMES][voiced[k:k + SEG_CHANGE_FRAMES]]
+            if len(look) >= max(1, SEG_CHANGE_FRAMES * 2 // 3) and abs(np.median(look) - med) > SEG_CHANGE:
                 out.append((cur_start, k, int(round(med))))
                 cur_start, cur_vals = k, [val]
                 continue
         cur_vals.append(val)
     if cur_start is not None:
         out.append((cur_start, len(notes), int(round(np.median(cur_vals)))))
-    res = [(t0 + a * PITCH_HOP, t0 + b * PITCH_HOP, p) for a, b, p in out if (b - a) * PITCH_HOP >= 0.06]
+    res = [(t0 + a * PITCH_HOP, t0 + b * PITCH_HOP, p) for a, b, p in out if (b - a) * PITCH_HOP >= SEG_MIN_S]
+    if not res and out:
+        # SEG_MIN_S quita los trocitos de deslizamiento, no la unica nota de una silaba corta: si no queda ninguna,
+        # se queda la mas larga (desde 0,06 s, como antes), que si no la silaba saldria hablada (sin tono)
+        a, b, p = max(out, key=lambda x: x[1] - x[0])
+        if (b - a) * PITCH_HOP >= 0.06:
+            res = [(t0 + a * PITCH_HOP, t0 + b * PITCH_HOP, p)]
     return res, vfrac
 
 
@@ -118,7 +134,7 @@ def _held_end(per, end: float, limit: float, voiced_thr: float = 0.45) -> float:
     for k in range(i, lim):
         if per[k] >= voiced_thr:
             last = k
-        elif (k - (last if last is not None else i)) > 8:
+        elif (k - (last if last is not None else i)) > HOLD_GAP_FRAMES:
             break
     return max(end, (last + 1) * PITCH_HOP) if last is not None else end
 
@@ -195,7 +211,7 @@ def generate_vocal_track(lyr: Lyrics, times, midi, per, tm: TempoMap, time_offse
                 groups.append(wsegs[start:])
                 for si, (s, grp) in enumerate(zip(syls, groups)):
                     text = s if si == len(syls) - 1 else s + "-"
-                    for gi, (a, b, p) in enumerate(grp[:3]):
+                    for gi, (a, b, p) in enumerate(grp[:SEG_MAX_PER_SYL]):
                         vn = VocalNote(0, 0, p, text if gi == 0 else "+")
                         vn.extra_times = (a, b)  # type: ignore[attr-defined]
                         line_notes.append(vn)
@@ -215,7 +231,7 @@ def generate_vocal_track(lyr: Lyrics, times, midi, per, tm: TempoMap, time_offse
                     line_notes[-1].extra_times = (s0, s1)  # type: ignore[attr-defined]
                     continue
                 first = True
-                for (a, b, p) in segs[:3]:
+                for (a, b, p) in segs[:SEG_MAX_PER_SYL]:
                     lyric = text if first else "+"
                     vn = VocalNote(0, 0, p, lyric)
                     vn.extra_times = (a if first else a, b)  # type: ignore[attr-defined]
